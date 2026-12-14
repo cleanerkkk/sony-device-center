@@ -1,6 +1,7 @@
 #include <QtTest>
 #include "DeviceCenterController.h"
 #include "DeviceBackend.h"
+#include "I18nManager.h"
 #include "sony/core/DeviceService.h"
 #include "../support/ReplyTransport.h"
 #include <chrono>
@@ -157,6 +158,17 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(),2000);
         QVERIFY2(controller.lastError().isEmpty(), qPrintable(controller.lastError()));
         QCOMPARE(lastAmbientLevel(),15);
+    }
+    void simplifiedChineseLabelsAndFallback() {
+        auto& i18n = I18nManager::instance();
+        QCOMPARE(i18n.translate("nav_overview","zh_CN"), QStringLiteral("概览"));
+        QCOMPARE(i18n.translate("When removed","zh_CN"), QStringLiteral("摘下后关机"));
+        QCOMPARE(i18n.translate(" · Case ","zh_CN"), QStringLiteral(" · 充电仓 "));
+        QCOMPARE(i18n.translate(" (charging at last sync)","zh_CN"), QStringLiteral("（同步时充电中）"));
+        QCOMPARE(i18n.translate("Manual","zh_CN"), QStringLiteral("手动"));
+        QCOMPARE(i18n.translate("Heavy","zh_CN"), QStringLiteral("重低音"));
+        QCOMPARE(i18n.translate("nav_overview","en"), QStringLiteral("Overview"));
+        QCOMPARE(i18n.translate("AAC","zh_CN"), QStringLiteral("AAC"));
     }
     void destructionDrainsWorkerAndCallbacks() {
         auto service = std::make_shared<SlowService>();

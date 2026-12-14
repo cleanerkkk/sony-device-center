@@ -15,6 +15,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QSettings>
+#include <QLocale>
 #include <QSemaphore>
 #include <QStandardPaths>
 #include <QTextStream>
@@ -28,7 +29,10 @@ namespace sony::devicecenter {
 DeviceCenterController::DeviceCenterController(QObject* parent, std::shared_ptr<core::IDeviceService> service)
     : QObject(parent) {
     QSettings settings("SonyBridge", "SonyDeviceCenter");
-    _currentLanguage = settings.value("language", "en").toString();
+    const auto locale = QLocale::system();
+    const bool simplified = locale.language() == QLocale::Chinese &&
+                            locale.script() == QLocale::SimplifiedHanScript;
+    _currentLanguage = settings.value("language", simplified ? "zh_CN" : "en").toString();
     _backend = new DeviceBackend(std::move(service));
     _backend->moveToThread(&_worker);
     connect(&_worker, &QThread::started, _backend, &DeviceBackend::start);

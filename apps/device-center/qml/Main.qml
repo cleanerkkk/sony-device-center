@@ -23,8 +23,11 @@ ApplicationWindow {
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
             color: controller.lastError.length ? window.danger : window.txtDim
-            text: controller.lastError.length ? controller.lastError :
-                controller.busy ? window.tr("Working…") : window.tr("Connection: ") + window.tr(controller.connectionState)
+            text: controller.lastError.length ? window.tr(controller.lastError) :
+                controller.busy ? window.tr("Working…") :
+                Qt.platform.os === "windows" && !controller.connected && controller.connectionState === "retrying"
+                    ? window.tr("Connect the headphones in Windows. This app will retry automatically.")
+                    : window.tr("Connection: ") + window.tr(controller.connectionState)
         }
     }
 
@@ -608,7 +611,7 @@ ApplicationWindow {
                         spacing: 2
                         Text {
                             textFormat: Text.PlainText
-                            text: "DEVICE"
+                            text: window.tr("DEVICE")
                             color: window.txtDim
                             font.family: window.monoFamily
                             font.pixelSize: 12
@@ -616,7 +619,7 @@ ApplicationWindow {
                         }
                         Text {
                             textFormat: Text.PlainText
-                            text: "Center"
+                            text: window.tr("Center")
                             color: window.accentSoft
                             font.pixelSize: 17
                             font.weight: Font.DemiBold
@@ -837,21 +840,22 @@ ApplicationWindow {
                         anchors.rightMargin: 13
                         spacing: 9
 
-                        Glyph { path: window.icons.bluetooth; size: 15; color: window.success }
+                        Glyph { path: window.icons.bluetooth; size: 15; color: controller.connected ? window.success : window.txtFaint }
 
                         ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 0
                             Text {
                                 textFormat: Text.PlainText
-                                text: "SDK Core"
+                                text: window.tr("Device connection")
                                 color: window.txtDim
                                 font.pixelSize: 11
                                 font.weight: Font.Medium
                             }
                             Text {
                                 textFormat: Text.PlainText
-                                text: "IPC · RFCOMM V2"
+                                text: controller.connected ? (Qt.platform.os === "windows" ? window.tr("Direct Bluetooth") : window.tr("connected"))
+                                                           : window.tr("Waiting for Bluetooth")
                                 color: window.txtFaint
                                 font.pixelSize: 10
                             }
@@ -861,7 +865,7 @@ ApplicationWindow {
                             Layout.preferredWidth: 7
                             Layout.preferredHeight: 7
                             radius: 3.5
-                            color: window.success
+                            color: controller.connected ? window.success : window.txtFaint
                         }
                     }
                 }
@@ -905,11 +909,11 @@ ApplicationWindow {
                             Text {
                                 textFormat: Text.PlainText
                                 visible: controller.batteryLeft >= 0 || controller.batteryRight >= 0 || controller.batteryCase >= 0
-                                text: "L " + (controller.batteryLeft >= 0 ? controller.batteryLeft + "%" : "—")
-                                    + " · R " + (controller.batteryRight >= 0 ? controller.batteryRight + "%" : "—")
+                                text: window.tr("L ") + (controller.batteryLeft >= 0 ? controller.batteryLeft + "%" : "—")
+                                    + window.tr(" · R ") + (controller.batteryRight >= 0 ? controller.batteryRight + "%" : "—")
                                     + window.tr(" · Case ") + (controller.batteryCase >= 0 ? controller.batteryCase + "%" : "—")
                                     + (controller.caseCharging ? window.tr(" (charging at last sync)") : "")
-                                    + (controller.firmware.length ? " · FW " + controller.firmware : "")
+                                    + (controller.firmware.length ? window.tr(" · FW ") + controller.firmware : "")
                                 color: window.txtDim
                                 font.pixelSize: 12
                             }
@@ -1372,7 +1376,8 @@ ApplicationWindow {
                         }
                         Text {
                             textFormat: Text.PlainText
-                            text: controller.tenBandEqualizer ? window.tr("Ten bands, fine-grained.")
+                            text: controller.wfXm6 ? window.tr("Adjusting a band saves the curve to Manual.")
+                                  : controller.tenBandEqualizer ? window.tr("Ten bands, fine-grained.")
                                   : window.tr("Five bands, plus dedicated Clear Bass.")
                             color: window.txtDim
                             font.pixelSize: 13
@@ -1466,7 +1471,7 @@ ApplicationWindow {
                                 Item { Layout.fillWidth: true }
                                 Text {
                                     textFormat: Text.PlainText
-                                    text: controller.equalizerPresetName
+                                    text: window.tr(controller.equalizerPresetName)
                                     color: window.accentSoft
                                     font.pixelSize: 12
                                     font.weight: Font.DemiBold
@@ -1832,7 +1837,9 @@ ApplicationWindow {
                         }
                         Text {
                             textFormat: Text.PlainText
-                            text: window.tr("Hand the connection to another set without re-pairing.")
+                            text: controller.pairedDevices.length ? window.tr("Hand the connection to another set without re-pairing.")
+                                  : Qt.platform.os === "windows" ? window.tr("Connect the headphones in Windows. This app will retry automatically.")
+                                  : window.tr("No connected headphones")
                             color: window.txtDim
                             font.pixelSize: 13
                         }
