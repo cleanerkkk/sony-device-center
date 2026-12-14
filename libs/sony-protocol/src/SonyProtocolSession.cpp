@@ -8,8 +8,8 @@ namespace sony::protocol {
 SonyProtocolSession::SonyProtocolSession(std::unique_ptr<transport::ITransport> transport)
     : _ownedTransport(std::move(transport)), _transport(_ownedTransport.get()) {}
 
-SonyProtocolSession::SonyProtocolSession(transport::ITransport* transport)
-    : _transport(transport) {}
+SonyProtocolSession::SonyProtocolSession(transport::ITransport* transport, bool wfLive)
+    : _transport(transport), _wfLive(wfLive) {}
 
 SonyProtocolSession::~SonyProtocolSession() {
     disconnect();
@@ -43,6 +43,9 @@ void SonyProtocolSession::start() {
         _hasAck = false;
         _pendingRequest.reset();
     }
+    _unanswered = 0;
+    _lastAckWrite = {};
+    _lastData.clear();
     _startReader();
 }
 
@@ -197,8 +200,11 @@ void SonyProtocolSession::_handleDecodedFrame(const SonyFrame& frame) {
     if (frame.type == DataType::Ack) {
         Logger::debug(LogCategory::Session, "RX  ACK seq=" + std::to_string(frame.sequence));
         std::lock_guard lock(_sessionMtx);
+        // A late ACK from an earlier request cannot rewrite the sequence
+        // of the next WF-XM6 packet or confirm an unrelated write.
+        if (_wfLive && frame.sequence != (1 - (_expectedAckSeq & 1))) return;
         _hasAck = true;
-        if (frame.sequence <= 1) {
+        if (!_wfLive && frame.sequence <= 1) {
             _sequence.store(frame.sequence);
         }
         if (_pendingRequest) {
@@ -223,10 +229,12 @@ void SonyProtocolSession::_handleDecodedFrame(const SonyFrame& frame) {
         bool isDuplicate = false;
         {
             std::lock_guard lock(_sessionMtx);
-            if (_lastSeenDataSeq.has_value() && *_lastSeenDataSeq == frame.sequence) {
+            if (_lastSeenDataSeq.has_value() && *_lastSeenDataSeq == frame.sequence &&
+                (!_wfLive || _lastData == frame.payload)) {
                 isDuplicate = true;
             } else {
                 _lastSeenDataSeq = frame.sequence;
+                if (_wfLive) _lastData = frame.payload;
             }
         }
         if (isDuplicate) {
@@ -249,7 +257,9 @@ void SonyProtocolSession::_handleDecodedFrame(const SonyFrame& frame) {
                     }
                 }
             }
-            if (!matchedRequest) {
+            // Keep the original replay behavior for older clients only.
+            // A cached reply is not evidence for a live hardware query.
+            if (!matchedRequest && !_wfLive) {
                 _unmatchedFrames.push_back(frame);
                 if (_unmatchedFrames.size() > 32) {
                     _unmatchedFrames.pop_front();
@@ -294,6 +304,9 @@ void SonyProtocolSession::_writeFrame(const SonyFrame& frame) {
     if (!_transport || !_transport->isConnected()) {
         throw SonyException(SonyErrorCode::Disconnected, "Transport not connected");
     }
+    // Separate an outgoing ACK from the next command. Never delay the ACK itself.
+    if (_wfLive && frame.type == DataType::DataMdr)
+        std::this_thread::sleep_until(_lastAckWrite + std::chrono::milliseconds(25));
     auto encoded = FrameCodec::encode(frame);
     Logger::logTx(encoded, Logger::describePayload(frame.payload));
     std::span<const std::byte> byteSpan(reinterpret_cast<const std::byte*>(encoded.data()), encoded.size());
@@ -304,6 +317,7 @@ void SonyProtocolSession::_writeFrame(const SonyFrame& frame) {
             if (!n) throw SonyException(SonyErrorCode::Disconnected, "Bluetooth send returned EOF");
             sent += n;
         }
+        if (_wfLive && frame.type == DataType::Ack) _lastAckWrite = std::chrono::steady_clock::now();
     } catch (const SonyException& ex) {
         if (ex.code() != SonyErrorCode::Timeout) {
             _running = false; _ackCv.notify_all(); _responseCv.notify_all();
@@ -406,9 +420,19 @@ SonyFrame SonyProtocolSession::sendAndAwaitResponse(
     }
     if (!received || !_pendingRequest || !_pendingRequest->hasResponse) {
         _pendingRequest.reset();
+        // The socket can stay open long after the headset stops answering.
+        // Recover through the normal DeviceService path. Never retry a SET.
+        if (_wfLive && ++_unanswered >= 3) {
+            _running.store(false);
+            _ackCv.notify_all();
+            _responseCv.notify_all();
+            Logger::warn(LogCategory::Session, "Three unanswered WF-XM6 queries; refreshing control connection");
+            throw SonyException(SonyErrorCode::Disconnected, "Headphones stopped responding");
+        }
         throw SonyException(SonyErrorCode::Timeout, "Timeout waiting for response from device");
     }
 
+    _unanswered = 0;
     _hasAck = false;
     SonyFrame resp = std::move(_pendingRequest->response);
     _pendingRequest.reset();

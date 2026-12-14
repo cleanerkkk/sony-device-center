@@ -87,6 +87,14 @@ void SonyDevice::connect(const transport::DeviceAddress& address, std::string_vi
     }
 
     refreshAll();
+    if (_profile.model == protocol::SonyModel::WF1000XM6) {
+        const auto snap = snapshot();
+        const auto good = [&](const char* key){return snap->features.at(key).availability == "valid";};
+        if (!isConnected() || (!good("battery") && !good("noiseControl") && !good("codec") && !good("equalizer"))) {
+            disconnect();
+            throw SonyException(SonyErrorCode::Disconnected, "No verified headset readings");
+        }
+    }
 
     _dispatcher.dispatch(protocol::ConnectionChanged{
         .connected = true,
@@ -147,7 +155,8 @@ protocol::DeviceEventDispatcher& SonyDevice::events() noexcept {
 }
 
 void SonyDevice::_setupSession() {
-    _session = std::make_unique<protocol::SonyProtocolSession>(_transport.get());
+    _session = std::make_unique<protocol::SonyProtocolSession>(
+        _transport.get(), _profile.model == protocol::SonyModel::WF1000XM6);
     if (_version == SonyProtocolVersion::V1) {
         _protocol = std::make_unique<protocol::ProtocolV1>(*_session);
     } else {

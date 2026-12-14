@@ -26,7 +26,7 @@ public:
     using NotificationCallback = std::function<void(const SonyFrame&)>;
 
     explicit SonyProtocolSession(std::unique_ptr<transport::ITransport> transport);
-    explicit SonyProtocolSession(transport::ITransport* transport);
+    explicit SonyProtocolSession(transport::ITransport* transport, bool wfLive = false);
     ~SonyProtocolSession();
 
     SonyProtocolSession(const SonyProtocolSession&) = delete;
@@ -70,6 +70,10 @@ private:
     std::unique_ptr<transport::ITransport> _ownedTransport;
     transport::ITransport* _transport{nullptr};
 
+    const bool _wfLive{false};
+    unsigned _unanswered{0}; // Serialized by the request path.
+    std::chrono::steady_clock::time_point _lastAckWrite{};
+    std::vector<uint8_t> _lastData;
     std::atomic<bool> _running{false};
     std::thread _readerThread;
 
