@@ -1,6 +1,7 @@
 #include "sony/protocol/ProtocolV2.h"
 #include "ProtocolHelpers.h"
 #include "NoiseControlCodec.h"
+#include "sony/protocol/WfBattery.h"
 #include <algorithm>
 
 namespace sony::protocol {
@@ -47,6 +48,32 @@ BatteryState ProtocolV2::getBattery() {
     // V2 battery request uses opcode 0x22
     BatteryState state;
 
+    if (_wfXm6) {
+        // Read the connection status separately. A zero in a disconnected
+        // earbud's slot is not a live measurement, and the case can be stale.
+        auto read = [&](uint8_t op, uint8_t type) -> bool {
+            if (!_session.isConnected()) return false;
+            try {
+                auto reply = _session.sendAndAwaitResponse(
+                    SonyFrame{.type = DataType::DataMdr, .payload = {op,type}},
+                    static_cast<uint8_t>(op + 1), type, std::chrono::milliseconds(1100));
+                return op == 0x12 ? wf::readLink(state,reply.payload) : wf::readLevels(state,reply.payload);
+            } catch (const SonyException& ex) {
+                if (ex.code() != SonyErrorCode::Timeout) throw;
+                return false;
+            }
+        };
+        read(0x12, 1);
+        if (!read(0x22, 9)) read(0x22, 1);
+        if (!read(0x22, 10)) read(0x22, 2);
+        if ((!state.left || *state.left > 100) && (!state.right || *state.right > 100))
+            read(0x22, 0);
+        wf::summarize(state);
+        if (!state.left && !state.right && !state.main)
+            throw SonyException(SonyErrorCode::Timeout, "Waiting for earbud readings");
+        return state;
+    }
+
     // 1. Single battery (over-ear / main): GET 22 00 -> RET 23 00 <level> <charging>
     try {
         auto resp = _session.sendAndAwaitResponse(
@@ -87,13 +114,8 @@ BatteryState ProtocolV2::getBattery() {
             0x0a,
             std::chrono::milliseconds(1000)
         );
-        // 23 0a <level> <status> <threshold>. 00 00 1e and 00 01 1e
-        // coincide with "--" in Sound Connect on this WF model. Byte 4
-        // is the low-battery threshold, never the remaining percentage.
-        if (resp.payload.size() >= 4 && resp.payload[2] <= 100 &&
-            !(_wfXm6 && resp.payload[2] == 0)) {
+        if (resp.payload.size() >= 4 && resp.payload[2] <= 100) {
             state.caseBattery = static_cast<int>(resp.payload[2]);
-            state.caseCharging = _wfXm6 && resp.payload[3] == 1;
         }
     } catch (const SonyException&) {}
 
@@ -166,7 +188,7 @@ EqualizerState ProtocolV2::getEqualizer() {
     auto resp = _session.sendAndAwaitResponse(
         SonyFrame{ .type = DataType::DataMdr, .payload = {0x56, inquired} },
         0x57,
-        -1,
+        _wfXm6 ? 4 : -1,
         std::chrono::milliseconds(1000)
     );
 
@@ -269,7 +291,7 @@ std::string ProtocolV2::getFirmwareVersion() {
     auto resp = _session.sendAndAwaitResponse(
         SonyFrame{ .type = DataType::DataMdr, .payload = {0x04, 0x02} },
         0x05,
-        -1,
+        _wfXm6 ? 2 : -1,
         std::chrono::milliseconds(1000)
     );
     if (resp.payload.size() > 3) {
@@ -283,10 +305,11 @@ std::string ProtocolV2::getCodec() {
     auto resp = _session.sendAndAwaitResponse(
         SonyFrame{ .type = DataType::DataMdr, .payload = {0x12, 0x02} },
         0x13,
-        -1,
+        _wfXm6 ? 2 : -1,
         std::chrono::milliseconds(1000)
     );
     if (resp.payload.size() >= 3) {
+        if (_wfXm6 && resp.payload[2] == 0) return "Idle";
         return codecName(resp.payload[2]);
     }
     return "";
@@ -297,7 +320,7 @@ int ProtocolV2::getAutoPowerOff() {
     auto resp = _session.sendAndAwaitResponse(
         SonyFrame{ .type = DataType::DataMdr, .payload = {0x26, 0x05} },
         0x27,
-        -1,
+        _wfXm6 ? 5 : -1,
         std::chrono::milliseconds(1000)
     );
     if (resp.payload.size() >= 4) {

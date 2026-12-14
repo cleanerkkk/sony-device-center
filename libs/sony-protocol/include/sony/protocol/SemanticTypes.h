@@ -7,6 +7,8 @@
 
 namespace sony::protocol {
 
+enum class ChargeStatus : uint8_t { NotCharging = 0, Charging = 1, Unknown = 2, Charged = 3 };
+
 struct BatteryState {
     std::optional<int> main;
     std::optional<int> left;
@@ -16,6 +18,10 @@ struct BatteryState {
     // Reported by the earbuds at the last case sync. Never treat it as
     // a live charging indication for either earbud.
     bool caseCharging{false};
+    std::optional<bool> leftOnline, rightOnline;
+    ChargeStatus leftStatus{ChargeStatus::Unknown};
+    ChargeStatus rightStatus{ChargeStatus::Unknown};
+    ChargeStatus caseStatus{ChargeStatus::Unknown};
 };
 
 enum class NoiseControlMode {

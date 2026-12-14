@@ -5,6 +5,7 @@
 #include "sony/core/IpcClient.h"
 #include "../support/PrivateSocket.h"
 #include "../support/ReplyTransport.h"
+#include "../support/WfPowerTransport.h"
 #include <future>
 #include <fstream>
 #include <condition_variable>
@@ -248,3 +249,55 @@ TEST_CASE("Windows rediscovers a returning device after an empty list", "[core][
     CHECK(service.isConnected());
 }
 #endif
+
+TEST_CASE("WF-XM6: stale connection and a silent Bluetooth control session recover automatically", "[core][wf-power]") {
+    auto now=DeviceService::Clock::time_point{};
+    auto tr=std::make_shared<WfPowerTransport>();
+    auto disc=std::make_shared<FakeDeviceDiscovery>();
+    disc->addDevice({"WF-1000XM6",DeviceAddress("11:22:33:44:55:66"),true,true});
+    DeviceService service(tr,disc,[&]{return now;});
+    service.startAutoConnect();
+    service.tick();
+    REQUIRE(service.isConnected());
+    REQUIRE(service.snapshot()->codec=="AAC");
+    tr->silent=true;
+    for (int i=0; i<3 && service.isConnected(); i++) {now+=std::chrono::seconds(2);service.tick();}
+    REQUIRE_FALSE(service.isConnected());
+    tr->silent=false; tr->codec=0x10; tr->offlineLeft=true;
+    service.tick();
+    REQUIRE(service.isConnected());
+    CHECK(tr->connects==2);
+    auto s=JsonProtocol::snapshot(service);
+    CHECK(s["battery"]["leftConnected"]==false);
+    CHECK(s["battery"]["left"].is_null());
+    CHECK(s["battery"]["right"]==67);
+    CHECK(s["battery"]["main"]==67);
+    CHECK(s["battery"]["leftCharge"]=="unknown");
+    CHECK(s["codec"]=="LDAC");
+    CHECK(s["noiseControl"]["mode"]=="cancelling");
+    CHECK(s["lastError"]=="");
+}
+
+TEST_CASE("WF-XM6: charging flags are independent, including disconnect", "[core][wf-power]") {
+    auto tr=std::make_shared<WfPowerTransport>();
+    tr->leftFlag=1;
+    DeviceService service(tr);
+    service.connect(DeviceAddress("11:22:33:44:55:66"),"WF-1000XM6");
+    auto b=JsonProtocol::snapshot(service)["battery"];
+    CHECK(b["leftCharge"]=="charging");
+    CHECK(b["rightCharge"]=="notCharging");
+    CHECK(b["caseCharge"]=="notCharging");
+    CHECK(b["charging"]==true);
+    tr->leftFlag=2;
+    tr->rightFlag=3;
+    service.activeDevice()->refreshBattery();
+    b=JsonProtocol::snapshot(service)["battery"];
+    CHECK(b["leftCharge"]=="unknown");
+    CHECK(b["rightCharge"]=="charged");
+    CHECK(b["charging"]==false);
+    service.disconnect();
+    b=JsonProtocol::snapshot(service)["battery"];
+    CHECK(b["leftConnected"].is_null());
+    CHECK(b["rightCharge"]=="unknown");
+    CHECK(b["caseCharge"]=="unknown");
+}

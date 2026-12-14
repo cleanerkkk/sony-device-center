@@ -61,7 +61,8 @@ void DeviceService::_connect(const transport::DeviceAddress& address, std::strin
     if (!_device->isConnected()) throw SonyException(SonyErrorCode::Disconnected, "Bluetooth link closed during initialization");
     _wasConnected = true; _connectionState = "connected"; _lastError.clear(); _retrySeconds = 1;
     _nextSettings = _now() + std::chrono::seconds(5);
-    _nextBattery = _now() + std::chrono::seconds(30);
+    _nextBattery = _now() + std::chrono::seconds(
+        _device->profile().model == protocol::SonyModel::WF1000XM6 ? 6 : 30);
     Logger::info(LogCategory::Device, "Connected to " + std::string(name));
 }
 
@@ -111,12 +112,21 @@ std::string DeviceService::lastError() const { std::lock_guard lock(_mutex); ret
 void DeviceService::tick() {
     std::lock_guard lock(_mutex);
     if (isConnected()) {
+        const bool wf = _device->profile().model == protocol::SonyModel::WF1000XM6;
+        if (wf && (_now() >= _nextBattery || _device->needsPowerRefresh())) {
+            _device->refreshBattery();
+            const auto snapshot = _device->snapshot();
+            const bool single = snapshot->battery.leftOnline == false || snapshot->battery.rightOnline == false;
+            const bool retry = snapshot->features.at("battery").availability != "valid";
+            _nextBattery = _now() + std::chrono::seconds(retry ? 2 : single ? 4 : 8);
+            return;
+        }
         if (_now() >= _nextSettings) {
             // One inquiry per tick keeps maintenance from monopolizing requests.
             _device->refreshSettingsStep();
             _nextSettings = _now() + std::chrono::milliseconds(500);
         }
-        if (_now() >= _nextBattery) {
+        if (!wf && _now() >= _nextBattery) {
             _device->refreshBattery(); _nextBattery = _now() + std::chrono::seconds(30);
         }
         return;

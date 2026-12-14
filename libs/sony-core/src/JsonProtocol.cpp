@@ -1,6 +1,7 @@
 #include "sony/core/JsonProtocol.h"
 #include "sony/protocol/EqualizerPresets.h"
 #include <cctype>
+#include "sony/protocol/WfBattery.h"
 namespace sony::core {
 using Json = JsonProtocol::Json;
 namespace {
@@ -18,6 +19,12 @@ Json JsonProtocol::snapshot(IDeviceService& service) {
     auto* dev = service.activeDevice();
     auto s = service.snapshot();
     const auto c = dev ? dev->capabilities() : protocol::DeviceCapabilities{};
+    const auto batteryStatus = s->features.find("battery");
+    const bool powerLive = connected && batteryStatus != s->features.end() &&
+                           batteryStatus->second.availability == "valid";
+    auto reported = [powerLive](auto status) {
+        return powerLive ? protocol::wf::chargeName(status) : "unknown";
+    };
     Json features = Json::object();
     for (const auto& [name, status] : s->features) {
         features[name] = {{"availability", !connected && status.availability == "valid" ? "stale" : status.availability},
@@ -34,8 +41,13 @@ Json JsonProtocol::snapshot(IDeviceService& service) {
             {"speakToChat", c.speakToChat}, {"adaptiveVolume", c.adaptiveVolume}, {"autoPowerOff", c.autoPowerOff}}},
         {"features", features},
         {"battery", {{"main", optional(s->battery.main)}, {"left", optional(s->battery.left)}, {"right", optional(s->battery.right)},
-            {"case", optional(s->battery.caseBattery)}, {"caseCharging", s->battery.caseCharging},
-            {"charging", s->battery.charging}}},
+            {"case", optional(s->battery.caseBattery)}, {"caseCharging", powerLive && s->battery.caseCharging},
+            {"charging", powerLive && s->battery.charging},
+            {"leftConnected", powerLive ? optional(s->battery.leftOnline) : Json(nullptr)},
+            {"rightConnected", powerLive ? optional(s->battery.rightOnline) : Json(nullptr)},
+            {"leftCharge", reported(s->battery.leftStatus)},
+            {"rightCharge", reported(s->battery.rightStatus)},
+            {"caseCharge", reported(s->battery.caseStatus)}}},
         {"noiseControl", {{"mode", s->noiseControl.mode == protocol::NoiseControlMode::NoiseCancelling ? "cancelling" :
             s->noiseControl.mode == protocol::NoiseControlMode::Ambient ? "ambient" : "off"},
             {"ambientLevel", s->noiseControl.ambientLevel}, {"focusOnVoice", s->noiseControl.focusOnVoice}}},
@@ -80,7 +92,10 @@ Json JsonProtocol::execute(const Json& request, IDeviceService& service) {
             auto* dev = service.activeDevice();
             if (!dev || !service.isConnected()) throw SonyException(SonyErrorCode::Disconnected, "Headphones are disconnected; wait for reconnection");
             const auto& c = dev->capabilities();
-            if (method == "anc") { supported(c.noiseCancelling); dev->setAnc(params.at("enabled").get<bool>()); }
+            if (method == "refreshReadings") {
+                supported(c.battery);
+                dev->refreshAll();
+            } else if (method == "anc") { supported(c.noiseCancelling); dev->setAnc(params.at("enabled").get<bool>()); }
             else if (method == "ambient") {
                 supported(c.ambientSound); const bool voice = params.value("focusOnVoice", false);
                 if (voice) supported(c.focusOnVoice);

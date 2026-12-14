@@ -8,6 +8,7 @@
 #include "sony/transport/ITransport.h"
 
 #include <memory>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -44,6 +45,7 @@ public:
     // Refresh state from device
     void refreshAll();
     void refreshBattery();
+    bool needsPowerRefresh() const noexcept { return _powerRefreshPending.load(); }
     void refreshNoiseControl();
     void refreshEqualizer();
     void refreshDsee();
@@ -62,6 +64,7 @@ public:
 
 private:
     unsigned _refreshStep{0};
+    std::atomic<bool> _powerRefreshPending{false};
     void _markSuccess(const std::string& feature);
     void _markError(const std::string& feature, const SonyException& ex);
     void _setupSession();

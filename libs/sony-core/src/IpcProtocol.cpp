@@ -2,11 +2,29 @@
 #include "sony/core/JsonProtocol.h"
 #include "sony/protocol/EqualizerPresets.h"
 #include <algorithm>
+#include "sony/protocol/WfBattery.h"
 #include <sstream>
 
 namespace sony::core {
 
 namespace {
+
+
+std::string wfBatteryText(const protocol::BatteryState& b) {
+    using protocol::wf::chargeName;
+    std::ostringstream out;
+    auto ear = [&](const char* side, const std::optional<int>& level,
+                   const std::optional<bool>& link, protocol::ChargeStatus charge) {
+        out << side << ": " << (level ? std::to_string(*level) + "%" : "--")
+            << " (" << (!link.has_value() ? "link unknown" : *link ? "online" : "offline")
+            << ", " << chargeName(charge) << ")\n";
+    };
+    ear("Left", b.left, b.leftOnline, b.leftStatus);
+    ear("Right", b.right, b.rightOnline, b.rightStatus);
+    out << "Case: " << (b.caseBattery ? std::to_string(*b.caseBattery) + "%" : "--")
+        << " (last sync, " << chargeName(b.caseStatus) << ")\n";
+    return out.str();
+}
 
 std::vector<std::string> splitTokens(std::string_view str) {
     std::vector<std::string> tokens;
@@ -179,12 +197,13 @@ IpcResponse IpcProtocol::execute(const IpcCommand& cmd, IDeviceService& service)
             if (snap->battery.main.has_value()) {
                 oss << "Battery: " << *snap->battery.main << "%\n";
             }
-            if (snap->battery.left) oss << "Left: " << *snap->battery.left << "%\n";
-            if (snap->battery.right) oss << "Right: " << *snap->battery.right << "%\n";
-            if (snap->battery.caseBattery) oss << "Case: " << *snap->battery.caseBattery << "%"
-                << (snap->battery.caseCharging ? " (charging at last sync)" : "") << "\n";
             const bool wf = dev->profile().model == protocol::SonyModel::WF1000XM6;
-            if (wf && !snap->battery.caseBattery) oss << "Case: --\n";
+            if (wf) oss << wfBatteryText(snap->battery);
+            else {
+                if (snap->battery.left) oss << "Left: " << *snap->battery.left << "%\n";
+                if (snap->battery.right) oss << "Right: " << *snap->battery.right << "%\n";
+                if (snap->battery.caseBattery) oss << "Case: " << *snap->battery.caseBattery << "%\n";
+            }
             oss << "\nNoise Control:\n  ";
             if (wf && snap->features.at("noiseControl").availability != "valid") oss << "Unknown\n";
             else if (snap->noiseControl.mode == protocol::NoiseControlMode::NoiseCancelling) {
@@ -219,14 +238,18 @@ IpcResponse IpcProtocol::execute(const IpcCommand& cmd, IDeviceService& service)
         }
 
         case IpcCommandType::Battery: {
+            if (dev->profile().model == protocol::SonyModel::WF1000XM6) {
+                resp.success = snap->features.at("battery").availability == "valid";
+                resp.message = resp.success ? "Battery status" : "Waiting for fresh earbud readings";
+                if (resp.success) resp.data = wfBatteryText(snap->battery);
+                return resp;
+            }
             std::ostringstream oss;
             if (snap->battery.left.has_value() && snap->battery.right.has_value()) {
                 oss << "Left: " << *snap->battery.left << "%, Right: " << *snap->battery.right << "%";
                 if (snap->battery.caseBattery.has_value()) {
                     oss << ", Case: " << *snap->battery.caseBattery << "%"
                         << (snap->battery.caseCharging ? " (charging at last sync)" : "");
-                } else if (dev->profile().model == protocol::SonyModel::WF1000XM6) {
-                    oss << ", Case: --";
                 }
             } else if (snap->battery.main.has_value()) {
                 oss << "Battery: " << *snap->battery.main << "%";

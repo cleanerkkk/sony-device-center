@@ -4,6 +4,8 @@
 #include "sony/protocol/FrameCodec.h"
 #include "sony/transport/FakeTransport.h"
 #include "ReplyingFakeTransport.h"
+#include "sony/protocol/WfBattery.h"
+#include "sony/protocol/CodecName.h"
 
 using namespace sony;
 using namespace sony::protocol;
@@ -344,8 +346,8 @@ TEST_CASE("WF-XM6 uses the observed V2 wire formats", "[protocol][wf-xm6]") {
         fake.queueReply({SonyFrame{.type=DataType::Ack, .sequence=seq},
             SonyFrame{.type=DataType::DataMdr, .sequence=seq, .payload=std::move(payload)}});
     };
-    SECTION("Read left and right even after aggregate success and ignore a case threshold") {
-        reply({0x23,0,40,0});
+    SECTION("Read the earbud links, charge flags and case level separately") {
+        reply({0x13,1,1,1});
         reply({0x23,9,45,0,40,0,100,100});
         reply({0x23,10,0,1,30});
         const auto b = v2.getBattery();
@@ -354,7 +356,7 @@ TEST_CASE("WF-XM6 uses the observed V2 wire formats", "[protocol][wf-xm6]") {
         CHECK(b.right == 40);
         CHECK_FALSE(b.caseBattery);
         CHECK_FALSE(b.caseCharging);
-        reply({0x23,0,40,0});
+        reply({0x13,1,1,1});
         reply({0x23,9,45,0,40,0,100,100});
         reply({0x23,10,33,1,30});
         const auto synced = v2.getBattery();
@@ -389,5 +391,74 @@ TEST_CASE("WF-XM6 uses the observed V2 wire formats", "[protocol][wf-xm6]") {
         reply({0x27,5,0x10,0});
         CHECK(v2.getAutoPowerOff() == 5);
         CHECK_THROWS_AS(v2.setAutoPowerOff(1), SonyException);
+    }
+}
+
+TEST_CASE("WF-XM6: an offline zero is missing, a connected zero is real", "[protocol][wf-power]") {
+    BatteryState b;
+    auto ingest=[&](std::vector<uint8_t> links, std::vector<uint8_t> amounts) {
+        REQUIRE(wf::readLink(b,links));
+        REQUIRE(wf::readLevels(b,amounts));
+        wf::summarize(b);
+    };
+    ingest({0x13,1,1,1},{0x23,9,32,0,67,0,100,100});
+    CHECK(b.left==32); CHECK(b.main==32);
+    ingest({0x15,1,0,1},{0x25,9,0,0,67,0,100,100});
+    CHECK_FALSE(b.left); CHECK(b.right==67); CHECK(b.main==67);
+    CHECK(b.leftOnline==false); CHECK(b.leftStatus==ChargeStatus::Unknown);
+    ingest({0x13,1,1,1},{0x23,9,45,0,67,0,100,100});
+    CHECK(b.left==45); CHECK(b.main==45); CHECK_FALSE(b.charging);
+    ingest({0x13,1,1,1},{0x23,9,0,0,67,0});
+    CHECK(b.left==0); CHECK(b.main==0);
+    ingest({0x13,1,1,0},{0x23,9,65,0,0,0});
+    CHECK(b.main==65); CHECK_FALSE(b.right);
+    ingest({0x13,1,0xff,1},{0x23,1,0,0,42,0});
+    CHECK_FALSE(b.leftOnline.has_value()); CHECK_FALSE(b.left); CHECK(b.main==42);
+}
+
+TEST_CASE("WF-XM6: separate left, right and case status, ignore invalid levels", "[protocol][wf-power]") {
+    BatteryState b;
+    for (uint8_t flag : {0,1,2,3,255}) {
+        const std::vector<uint8_t> levels{0x25,9,41,flag,72,0,100,100};
+        REQUIRE(wf::readLevels(b,levels));
+        wf::summarize(b);
+        CHECK(b.leftStatus == (flag == 255 ? ChargeStatus::Unknown : static_cast<ChargeStatus>(flag)));
+        CHECK(b.rightStatus==ChargeStatus::NotCharging);
+        CHECK(b.charging==(flag==1));
+    }
+    REQUIRE(wf::readLevels(b,std::vector<uint8_t>{0x23,1,255,0,88,1}));
+    wf::summarize(b);
+    CHECK_FALSE(b.left); CHECK(b.rightStatus==ChargeStatus::Charging);
+    CHECK(b.main==88); CHECK(b.charging);
+    REQUIRE(wf::readLevels(b,std::vector<uint8_t>{0x25,10,100,3,30}));
+    wf::summarize(b);
+    CHECK(b.caseStatus==ChargeStatus::Charged); CHECK_FALSE(b.caseCharging);
+    REQUIRE(wf::readLevels(b,std::vector<uint8_t>{0x25,10,0,1,30}));
+    wf::summarize(b);
+    CHECK_FALSE(b.caseBattery); CHECK(b.caseStatus==ChargeStatus::Unknown);
+    CHECK_FALSE(wf::readLevels(b,std::vector<uint8_t>{0x25,9,1,0,81}));
+    CHECK_FALSE(wf::readLink(b,std::vector<uint8_t>{0x13,1,0}));
+    CHECK(sony::protocol::detail::codecName(0x30)=="LC3");
+}
+
+TEST_CASE("WF-XM6: late query responses are never reused as fresh readings", "[protocol][wf-power]") {
+    ReplyingFakeTransport fake;
+    SonyProtocolSession session(&fake,true);
+    session.connect("11:22:33:44:55:66");
+    using namespace std::chrono_literals;
+    SonyFrame request{.type=DataType::DataMdr, .payload={0x12,2}};
+    CHECK_THROWS_AS(session.sendAndAwaitResponse(request,0x13,2,25ms), SonyException);
+    CHECK(session.isConnected());
+    const auto n=fake.sentCount();
+    fake.queueIncoming(FrameCodec::encode({DataType::DataMdr,1,{0x13,2,0x10}}));
+    for(int i=0;i<60 && fake.sentCount()==n;++i) std::this_thread::sleep_for(3ms);
+    REQUIRE(fake.sentCount()>n);
+    fake.queueReply({SonyFrame{.type=DataType::Ack,.sequence=0},
+        SonyFrame{.type=DataType::DataMdr,.sequence=0,.payload={0x13,1,1,1}},
+        SonyFrame{.type=DataType::DataMdr,.sequence=1,.payload={0x13,2,2}}});
+    CHECK(session.sendAndAwaitResponse(request,0x13,2,250ms).payload == std::vector<uint8_t>{0x13,2,2});
+    for (int i=0;i<3;++i) {
+        CHECK_THROWS_AS(session.sendAndAwaitResponse(request,0x13,2,25ms), SonyException);
+        CHECK(session.isConnected() == (i < 2));
     }
 }

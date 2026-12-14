@@ -4,7 +4,10 @@
 #include "sony/protocol/ProtocolV2.h"
 #include "sony/transport/Logger.h"
 #include <chrono>
+#include "sony/protocol/WfBattery.h"
 #include <thread>
+#include <algorithm>
+#include "sony/protocol/CodecName.h"
 
 namespace sony::core {
 namespace {
@@ -67,7 +70,7 @@ void SonyDevice::connect(const transport::DeviceAddress& address, std::string_vi
 
     {
         std::lock_guard lock(_stateMutex);
-        _state = {}; _refreshStep = 0;
+        _state = {}; _refreshStep = 0; _powerRefreshPending = false;
         const auto& c = _capabilities;
         for (const auto& [name, supported] : std::initializer_list<std::pair<std::string, bool>>{
             {"battery",c.battery},{"noiseControl",c.noiseCancelling || c.ambientSound},
@@ -180,22 +183,46 @@ void SonyDevice::_onNotification(const protocol::SonyFrame& frame) {
         std::lock_guard lock(_stateMutex);
         const bool wf = _profile.model == protocol::SonyModel::WF1000XM6;
         const auto& p = frame.payload;
-        if (wf && p.size() >= 2) {
-            if ((p[0] == 0x57 || p[0] == 0x59) &&
-                (p.size() != 14 || p[1] != 0x04 || p[3] != 10)) return;
-            if ((p[0] == 0x67 || p[0] == 0x69) && (p[1] != 0x19 || p.size() != 9)) return;
+        if (p.size() < 2) return;
+        if (wf && p[0] == 0x15 && p[1] == 1) {
+            // Link transitions invalidate the old level immediately. A connection
+            // event alone cannot make old data a fresh measurement.
+            if (!protocol::wf::readLink(_state.battery, p)) return;
+            protocol::wf::summarize(_state.battery);
+            _powerRefreshPending = true;
+            feature = "battery";
+        } else if (wf && p[0] == 0x25) {
+            auto next = _state.battery;
+            if (!protocol::wf::readLevels(next, p)) return;
+            _powerRefreshPending = true;
+            // The earbud's 00 00 placeholder can be delivered before the
+            // offline notification. Never let that erase the last good level.
+            // The next poll confirms zeros against a new 12 01 reading.
+            if ((p[1] == 1 || p[1] == 9) &&
+                ((p[2] == 0 && p[3] == 0) || (p[4] == 0 && p[5] == 0))) return;
+            protocol::wf::summarize(next);
+            _state.battery = next;
+            feature = "battery";
+        } else if (wf && p[0] == 0x15 && p[1] == 2 && p.size() >= 3) {
+            const auto codec = protocol::detail::codecName(p[2]);
+            if (codec.empty()) return;
+            _state.codec = codec;
+            feature = "codec";
+        } else {
+            if (wf) {
+                // Delayed GET replies must not undo a subsequent change.
+                if (p[0] == 0x23 || p[0] == 0x57 || p[0] == 0x67) return;
+                if (p[0] == 0x59 && (p.size() != 14 || p[1] != 4 || p[3] != 10 ||
+                    std::any_of(p.begin()+4, p.end(), [](uint8_t v){return v > 12;}))) return;
+                if (p[0] == 0x69 && (p[1] != 0x19 || p.size() != 9)) return;
+            }
+            if (!_dispatcher.parseNotificationPayload(p, _state, false)) return;
+            if (wf && p[0] == 0x69) _state.noiseControl.ambientLevel = p[6];
+            feature = (p[0] == 0x23 || p[0] == 0x25) ? "battery" :
+                (p[0] == 0x67 || p[0] == 0x69) ? "noiseControl" : "equalizer";
         }
-        if (p.size() < 2 || !_dispatcher.parseNotificationPayload(p, _state, false)) return;
-        if (wf && p.size() >= 4 && p[1] == 0x0a && (p[0] == 0x25 || p[0] == 0x23)) {
-            if (p[2] == 0 || p[2] > 100) _state.battery.caseBattery.reset();
-            _state.battery.caseCharging = _state.battery.caseBattery.has_value() && p[3] == 1;
-        }
-        if (wf && p[1] == 0x19 && (p[0] == 0x67 || p[0] == 0x69))
-            _state.noiseControl.ambientLevel = p[6];
-        const auto opcode = frame.payload[0];
-        feature = (opcode == 0x23 || opcode == 0x25) ? "battery" :
-            (opcode == 0x67 || opcode == 0x69) ? "noiseControl" : "equalizer";
-        _markSuccess(feature);
+        if (!wf || feature != "battery")
+            _markSuccess(feature);
         updated = std::make_shared<const protocol::DeviceState>(_state);
     }
     if (feature == "battery") _dispatcher.dispatch(protocol::BatteryChanged{updated->battery});
@@ -221,13 +248,17 @@ void SonyDevice::refreshBattery() {
     if (!_protocol) return;
     if (!_capabilities.battery) return;
     try {
+        _powerRefreshPending = false;
         auto bat = _protocol->getBattery();
         if (!bat.main && !bat.left && !bat.right && !bat.caseBattery)
             throw SonyException(SonyErrorCode::InvalidResponse, "No battery reading received");
         {
             std::lock_guard lock(_stateMutex);
+            // A newer change notification arrived while the multi-part read
+            // was in flight. Keep the new state and ask for a coherent set.
+            if (_powerRefreshPending) return;
             _state.battery = bat;
-        _markSuccess("battery");
+            _markSuccess("battery");
         }
         _dispatcher.dispatch(protocol::BatteryChanged{bat});
         _dispatcher.dispatch(protocol::DeviceStateChanged{snapshot()});
@@ -432,12 +463,14 @@ void SonyDevice::refreshSettingsStep() {
     // Nine steps, each scheduled separately. Optional features are never probed
     // on profiles that don't advertise them.
     const auto step = _refreshStep++ % 9;
+    const bool wf = _profile.model == protocol::SonyModel::WF1000XM6;
+    if (wf && step == 8) { refreshNoiseControl(); return; }
     if (step == 0) { refreshNoiseControl(); return; }
     if (step == 1) { refreshEqualizer(); return; }
     if (step == 2) { refreshDsee(); return; }
     std::string feature;
     try {
-        if (step == 3 && _capabilities.codecInfo) {
+        if ((step == 3 || (wf && step == 6)) && _capabilities.codecInfo) {
             feature = "codec"; auto value = _protocol->getCodec();
             if (value.empty()) throw SonyException(SonyErrorCode::InvalidResponse, "Codec not reported");
             std::lock_guard lock(_stateMutex); _state.codec = value; _markSuccess(feature);
