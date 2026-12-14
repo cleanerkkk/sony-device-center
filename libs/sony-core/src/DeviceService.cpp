@@ -130,12 +130,25 @@ void DeviceService::tick() {
         Logger::warn(LogCategory::Device, _lastError);
     }
     if (_now() < _nextAttempt) return;
+    unsigned retryLimit = 30;
     try {
         auto candidates = discoverDevices();
+#ifdef _WIN32
+        // Windows returns only system-connected devices. Rediscover quickly
+        // while the headphones are absent, but keep normal backoff for a
+        // failing service or an explicit address without discovery.
+        if (_discovery && candidates.empty()) retryLimit = 4;
+#endif
         if (!_target.empty()) {
             auto found = std::find_if(candidates.begin(), candidates.end(), [this](const auto& d) { return d.address == _target; });
             DiscoveredDevice selected{.address = _target};
             if (found != candidates.end()) selected = *found;
+#if defined(_WIN32)
+            // Without a name the safety fallback would assign a V1 profile
+            // to an offline V2 earbud on the next retry.
+            else if (_discovery && !_selected.empty() && _target == _selected && _device)
+                throw SonyException(SonyErrorCode::Disconnected, "Waiting for Windows Bluetooth audio");
+#endif
             candidates = {selected};
         }
         _connectionState = "searching";
@@ -148,6 +161,6 @@ void DeviceService::tick() {
     _connectionState = "retrying";
     Logger::warn(LogCategory::Device, _lastError + "; retry in " + std::to_string(_retrySeconds) + "s");
     _nextAttempt = _now() + std::chrono::seconds(_retrySeconds);
-    _retrySeconds = std::min(30u, _retrySeconds * 2);
+    _retrySeconds = std::min(retryLimit, _retrySeconds * 2);
 }
 } // namespace sony::core

@@ -229,3 +229,22 @@ TEST_CASE("IPC refuses insecure paths and recovers an owned stale socket", "[cor
     }
 }
 #endif
+
+#ifdef _WIN32
+TEST_CASE("Windows rediscovers a returning device after an empty list", "[core][recovery][windows]") {
+    auto now = DeviceService::Clock::time_point{};
+    auto transport = std::make_shared<ReplyTransport>();
+    auto discovery = std::make_shared<FakeDeviceDiscovery>();
+    DeviceService service(transport, discovery, [&]{ return now; });
+    service.startAutoConnect();
+    for (int seconds : {0,1,2,4,4}) {
+        now += std::chrono::seconds(seconds);
+        service.tick();
+        CHECK_FALSE(service.isConnected());
+    }
+    discovery->addDevice({"WH-1000XM3", DeviceAddress("11:22:33:44:55:66"), true, true});
+    now += std::chrono::seconds(4);
+    service.tick();
+    CHECK(service.isConnected());
+}
+#endif

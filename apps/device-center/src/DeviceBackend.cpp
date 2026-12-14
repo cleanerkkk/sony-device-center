@@ -79,7 +79,12 @@ void DeviceBackend::subscribe() {
 void DeviceBackend::poll() {
     if (_stopped || _incompatible || _stopRequested) return;
     try {
-        if (_service) { _service->tick(); subscribe(); }
+        if (_service) {
+            const bool previouslyConnected = _service->isConnected();
+            _service->tick();
+            subscribe();
+            if (previouslyConnected != _service->isConnected()) discover();
+        }
         publish();
     } catch (const std::exception& ex) {
         emit error(QString::fromUtf8(ex.what()), _generation);

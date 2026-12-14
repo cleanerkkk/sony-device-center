@@ -1,4 +1,7 @@
 #include "WindowsBluetoothConnector.h"
+#include <memory>
+#include <algorithm>
+#include <cctype>
 
 void WSAStartupWrapper()
 {
@@ -12,12 +15,8 @@ void WSAStartupWrapper()
 
 WindowsBluetoothConnector::WindowsBluetoothConnector()
 {
-	static bool startedUp = false;
-	if (!startedUp)
-	{
-		::WSAStartupWrapper();
-		startedUp = true;
-	}
+	static const bool ready = (::WSAStartupWrapper(), true);
+	(void)ready;
 }
 
 bool WindowsBluetoothConnector::_tryConnect(const char* uuid, SOCKADDR_BTH& sab)
@@ -32,17 +31,21 @@ bool WindowsBluetoothConnector::_tryConnect(const char* uuid, SOCKADDR_BTH& sab)
 
 void WindowsBluetoothConnector::connect(const std::string& addrStr)
 {
-	if (this->_socket == INVALID_SOCKET)
-	{
-		this->_initSocket();
-	}
+	// Failed service resolution leaves a Winsock socket unsuitable for reuse.
+	disconnect();
+	this->_initSocket();
 
 	SOCKADDR_BTH sab = { 0 };
 	sab.addressFamily = AF_BTH;
 	sab.btAddr = MACStringToLong(addrStr);
 
-	// try the v1 service UUID first, then fall back to the v2 (newer-generation) UUID.
-	if (_tryConnect(SONY_UUID, sab))
+	// Don't try the legacy service on a known WF-XM6. Keep the original
+	// discovery fallback for renamed and older headsets.
+	BLUETOOTH_DEVICE_INFO info = { sizeof(BLUETOOTH_DEVICE_INFO) };
+	info.Address.ullLong = sab.btAddr;
+	const bool wfXm6 = BluetoothGetDeviceInfo(nullptr, &info) == ERROR_SUCCESS
+		&& _wcsicmp(info.szName, L"WF-1000XM6") == 0;
+	if (!wfXm6 && _tryConnect(SONY_UUID, sab))
 	{
 		this->_protocolVersion = SonyProtocolVersion::V1;
 		this->_connected = true;
@@ -50,9 +53,10 @@ void WindowsBluetoothConnector::connect(const std::string& addrStr)
 	}
 
 	// A failed connect() can leave the socket unusable - recreate it before trying the v2 UUID.
-	::closesocket(this->_socket);
-	this->_socket = INVALID_SOCKET;
-	this->_initSocket();
+	if (!wfXm6) {
+		disconnect();
+		this->_initSocket();
+	}
 
 	if (_tryConnect(SONY_UUID_V2, sab))
 	{
@@ -61,7 +65,9 @@ void WindowsBluetoothConnector::connect(const std::string& addrStr)
 		return;
 	}
 
-	throw RecoverableException("Couldn't connect: " + std::to_string(WSAGetLastError()), true);
+	const int error = WSAGetLastError();
+	disconnect();
+	throw RecoverableException("Bluetooth connection failed (Windows " + std::to_string(error) + ")", true);
 }
 
 WindowsBluetoothConnector::~WindowsBluetoothConnector()
@@ -84,6 +90,16 @@ int WindowsBluetoothConnector::send(char* buf, size_t length)
 
 int WindowsBluetoothConnector::recv(char* buf, size_t length)
 {
+	// Waiting on select avoids treating an idle Bluetooth connection as
+	// failed and lets the session reader exit quickly on shutdown.
+	fd_set readSet;
+	FD_ZERO(&readSet);
+	FD_SET(this->_socket, &readSet);
+	timeval timeout{0, 250000};
+	const int ready = ::select(0, &readSet, nullptr, nullptr, &timeout);
+	if (ready == 0) throw RecoverableException("recv timed out", false);
+	if (ready == SOCKET_ERROR)
+		throw RecoverableException("Bluetooth select failed: " + std::to_string(WSAGetLastError()), true);
 	auto bytesReceived = ::recv(this->_socket, buf, length, 0);
 	if (bytesReceived == SOCKET_ERROR)
 	{
@@ -128,6 +144,8 @@ std::vector<BluetoothDevice> WindowsBluetoothConnector::getConnectedDevices()
 	}
 
 	do {
+		// BluetoothFindRadioClose closes the enumeration, not each radio.
+		std::unique_ptr<void, decltype(&CloseHandle)> radioOwner(radio, &CloseHandle);
 		dev_search_params.hRadio = radio;
 		devsInRadio = _findDevicesInRadio(&dev_search_params);
 		res.insert(res.end(), devsInRadio.begin(), devsInRadio.end());
@@ -172,12 +190,16 @@ void WindowsBluetoothConnector::_initSocket()
 	ULONG enable = TRUE;
 	if (::setsockopt(sock, SOL_RFCOMM, SO_BTH_AUTHENTICATE, reinterpret_cast<char*>(&enable), sizeof(enable)))
 	{
-		throw std::runtime_error("Couldn't set SO_BTH_AUTHENTICATE: " + std::to_string(WSAGetLastError()));
+		const int error = WSAGetLastError();
+		::closesocket(sock);
+		throw std::runtime_error("Couldn't set SO_BTH_AUTHENTICATE: " + std::to_string(error));
 	}
 
 	if (::setsockopt(sock, SOL_RFCOMM, SO_BTH_ENCRYPT, reinterpret_cast<char*>(&enable), sizeof(enable)))
 	{
-		throw std::runtime_error("Couldn't set SO_BTH_ENCRYPT: " + std::to_string(WSAGetLastError()));
+		const int error = WSAGetLastError();
+		::closesocket(sock);
+		throw std::runtime_error("Couldn't set SO_BTH_ENCRYPT: " + std::to_string(error));
 	}
 
 	// Bound recv so it can't block forever. Capability probing sends a GET and relies on this timeout to
@@ -186,6 +208,7 @@ void WindowsBluetoothConnector::_initSocket()
 	DWORD recvTimeoutMs = 2500;
 	::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&recvTimeoutMs), sizeof(recvTimeoutMs));
 
+	::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<char*>(&recvTimeoutMs), sizeof(recvTimeoutMs));
 	this->_socket = sock;
 }
 
@@ -227,7 +250,12 @@ std::vector<BluetoothDevice> WindowsBluetoothConnector::_findDevicesInRadio(BLUE
 
 	// Get the device info
 	do {
-		res.emplace_back(BluetoothDevice{ _wstringToUtf8(device_info.szName), MACBytesToString(device_info.Address.rgBytes) });
+		auto address = MACBytesToString(device_info.Address.rgBytes);
+		// The JSON connect command also canonicalizes addresses to uppercase.
+		std::transform(address.begin(), address.end(), address.begin(),
+			[](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+		res.emplace_back(BluetoothDevice{ _wstringToUtf8(device_info.szName), address,
+			device_info.fRemembered != FALSE || device_info.fAuthenticated != FALSE, device_info.fConnected != FALSE });
 	} while (BluetoothFindNextDevice(dev_find_handle, &device_info));
 
 	// NO more device, close the device handle
