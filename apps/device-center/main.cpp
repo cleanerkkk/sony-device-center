@@ -16,7 +16,7 @@ int main(int argc, char *argv[]) {
     QQuickStyle::setStyle("Basic");
     app.setApplicationName("Sony Device Center");
     app.setOrganizationName("SonyBridge");
-    app.setApplicationVersion(SONY_DEVICE_CENTER_VERSION);
+    app.setApplicationVersion(QStringLiteral(SONY_DEVICE_CENTER_VERSION) + "-XM6.2");
 
     // Wayland and the GNOME/KDE shells match a window to its .desktop entry by
     // this name; without it the taskbar falls back to a generic placeholder

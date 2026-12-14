@@ -13,6 +13,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
+#include <QDateTime>
 #include <QFileInfo>
 #include <QSettings>
 #include <QLocale>
@@ -69,40 +70,117 @@ void DeviceCenterController::_send(const QString& method, const QJsonObject& par
     const auto bytes = QJsonDocument(QJsonObject{{"method",method},{"params",params}}).toJson(QJsonDocument::Compact);
     QMetaObject::invokeMethod(_backend, [backend = _backend, bytes, generation] { backend->command(bytes, generation); }, Qt::QueuedConnection);
 }
+void DeviceCenterController::EarHistory::observe(bool offline, bool confirmed, int level, qint64 now) {
+    if (offline) {
+        if (!offlineAt && last >= 0) {
+            before = last;
+            after = -1;
+            offlineAt = now;
+            returnedAt = 0;
+        }
+        return;
+    }
+    if (!confirmed || level < 0 || level > 100) return;
+    if (offlineAt) {
+        after = level;
+        returnedAt = now;
+        offlineAt = 0;
+    } else if (returnedAt && now - returnedAt < 15000) {
+        // A first post-reconnect packet can still carry the previous level.
+        after = level;
+    }
+    last = level;
+}
+
+QVariantMap DeviceCenterController::EarHistory::present(qint64 now) const {
+    const bool recent = returnedAt > 0 && now - returnedAt < 5*60*1000;
+    return {{"before", offlineAt || recent ? before : -1}, {"after", recent ? after : -1}};
+}
+
 void DeviceCenterController::_applySnapshot(const QByteArray& data) {
     const auto s = QJsonDocument::fromJson(data).object();
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    const bool wasConnected = _connected;
     _connected = s.value("connected").toBool();
     _connectionState = s.value("connectionState").toString("disconnected");
     if (s.contains("name")) _deviceName = s.value("name").toString();
     if (s.contains("address")) _deviceAddress = s.value("address").toString();
-    if (!s.contains("features")) {
-        _batteryLevel = -1; _noiseControlMode = "unknown";
-        _batteryLeft = _batteryRight = _batteryCase = -1;
-        emit stateChanged(); return;
+    if (!_deviceAddress.isEmpty() && _deviceAddress != _historyAddress) {
+        _leftHistory = {}; _rightHistory = {};
+        _historyAddress = _deviceAddress;
     }
-    _features = s.value("features").toObject().toVariantMap();
+    if (wasConnected != _connected) _lastError.clear();
+    const auto features = s.value("features").toObject();
+    _features = features.toVariantMap();
     _capabilities = s.value("capabilities").toObject();
-    auto valid = [&s](const char* feature) {
-        return s.value("features").toObject().value(feature).toObject().value("availability").toString() == "valid";
+    _refreshingState = false;
+    auto usable = [&](const char* feature) {
+        if (!_connected) return false;
+        const auto status = features.value(feature).toObject();
+        const auto state = status.value("availability").toString();
+        if (state == "valid") return true;
+        if (!wfXm6()) return false;
+        if (state == "unknown") _refreshingState = true;
+        if (state != "stale") return false;
+        // A single missed read need not erase the previous value. Label
+        // the cached value and expire it even if the socket remains open.
+        _refreshingState = true;
+        const qint64 age = now - status.value("lastSuccessMs").toInteger();
+        return age >= 0 && age <= 18000;
     };
     const auto battery = s.value("battery").toObject();
-    _batteryLevel = _connected && valid("battery") ? battery.value("main").toInt(-1) : -1;
-    _batteryLeft = _connected && valid("battery") ? battery.value("left").toInt(-1) : -1;
-    _batteryRight = _connected && valid("battery") ? battery.value("right").toInt(-1) : -1;
-    _batteryCase = _connected && valid("battery") ? battery.value("case").toInt(-1) : -1;
-    _isCharging = _connected && battery.value("charging").toBool();
-    _caseCharging = _connected && battery.value("caseCharging").toBool();
+    const bool usablePower = usable("battery");
+    const auto status = features.value("battery").toObject();
+    const bool fresh = usablePower && status.value("availability").toString() == "valid";
+    auto percent = [&](const char* field) {
+        const int value = battery.value(field).toInt(-1);
+        return usablePower && value >= 0 && value <= 100 ? value : -1;
+    };
+    _batteryLevel = percent("main");
+    _batteryLeft = percent("left");
+    _batteryRight = percent("right");
+    _batteryCase = percent("case");
+    _isCharging = fresh && battery.value("charging").toBool();
+    _caseCharging = fresh && battery.value("caseCharging").toBool();
+    _powerInfo.clear();
+    if (wfXm6()) {
+        auto ear = [&](const char* conn, const char* charge, int value, EarHistory& history) {
+            const auto link = battery.value(conn);
+            const bool offline = fresh && link.isBool() && !link.toBool();
+            const bool online = fresh && link.toBool();
+            history.observe(offline || !_connected, online, value, now);
+            auto m = history.present(now);
+            m["link"] = offline ? "offline" : online ? "online" : "unknown";
+            m["charge"] = fresh ? battery.value(charge).toString("unknown") : QString("unknown");
+            return m;
+        };
+        const auto stamp = status.value("lastSuccessMs").toInteger();
+        _powerInfo["left"] = ear("leftConnected", "leftCharge", _batteryLeft, _leftHistory);
+        _powerInfo["right"] = ear("rightConnected", "rightCharge", _batteryRight, _rightHistory);
+        _powerInfo["caseCharge"] = fresh ? battery.value("caseCharge").toString("unknown") : QString("unknown");
+        _powerInfo["time"] = usablePower && stamp > 0 ?
+            QDateTime::fromMSecsSinceEpoch(stamp).toString("HH:mm:ss") : QString{};
+        _powerInfo["fresh"] = fresh;
+        _powerInfo["gap"] = fresh && _batteryLeft >= 0 && _batteryRight >= 0 &&
+            battery.value("leftConnected").toBool() && battery.value("rightConnected").toBool()
+            ? std::abs(_batteryLeft - _batteryRight) : -1;
+    }
     const auto nc = s.value("noiseControl").toObject();
-    _noiseControlMode = _connected && valid("noiseControl") ? nc.value("mode").toString() : "unknown";
+    _noiseControlMode = usable("noiseControl") ? nc.value("mode").toString("unknown") : "unknown";
     _ambientLevel = nc.value("ambientLevel").toInt(); _focusOnVoice = nc.value("focusOnVoice").toBool();
+    if (_ambientLevel > 0 && _ambientLevel <= 20) _lastAmbientLevel = _ambientLevel;
     const auto eq = s.value("equalizer").toObject();
-    _equalizerPreset = valid("equalizer") ? eq.value("preset").toInt() : -1;
-    _equalizerPresetName = valid("equalizer") ? eq.value("presetName").toString() : "Unknown";
-    _clearBass = eq.value("clearBass").toInt(); _equalizerBands = eq.value("bands").toArray().toVariantList();
-    _dsee = s.value("dsee").toBool(); _speakToChat = s.value("speakToChat").toBool();
-    _adaptiveVolume = s.value("adaptiveVolume").toBool(); _autoPowerOff = s.value("autoPowerOff").toInt();
-    _firmware = _connected && valid("firmware") ? s.value("firmware").toString() : QString{};
-    _codec = _connected && valid("codec") ? s.value("codec").toString("Unknown") : "Unknown";
+    const bool validEq = usable("equalizer");
+    _equalizerPreset = validEq ? eq.value("preset").toInt() : -1;
+    _equalizerPresetName = validEq ? eq.value("presetName").toString() : "Unknown";
+    _clearBass = validEq ? eq.value("clearBass").toInt() : 0;
+    _equalizerBands = validEq ? eq.value("bands").toArray().toVariantList() : QVariantList{};
+    _dsee = _connected && s.value("dsee").toBool();
+    _speakToChat = _connected && s.value("speakToChat").toBool();
+    _adaptiveVolume = _connected && s.value("adaptiveVolume").toBool();
+    _autoPowerOff = s.value("autoPowerOff").toInt();
+    _firmware = usable("firmware") ? s.value("firmware").toString() : QString{};
+    _codec = usable("codec") ? s.value("codec").toString("Unknown") : "Unknown";
     emit stateChanged(); emit capabilitiesChanged();
 }
 

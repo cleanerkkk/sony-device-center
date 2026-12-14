@@ -4,6 +4,7 @@
 #include "I18nManager.h"
 #include "sony/core/DeviceService.h"
 #include "../support/ReplyTransport.h"
+#include "../support/WfPowerTransport.h"
 #include <chrono>
 #include <condition_variable>
 using namespace sony;
@@ -158,6 +159,42 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(),2000);
         QVERIFY2(controller.lastError().isEmpty(), qPrintable(controller.lastError()));
         QCOMPARE(lastAmbientLevel(),15);
+    }
+    void wfSingleEarChangesAndTemporaryTimeout() {
+        auto tr=std::make_shared<WfPowerTransport>();
+        auto svc=std::make_shared<core::DeviceService>(tr);
+        svc->connect(transport::DeviceAddress("11:22:33:44:55:66"),"WF-1000XM6");
+        DeviceCenterController c(nullptr,svc);
+        QTRY_VERIFY_WITH_TIMEOUT(!c.busy(),1500);
+        QCOMPARE(c.batteryLevel(),32);
+        QCOMPARE(c.powerInfo().value("gap").toInt(),35);
+        // The earbud reports zero before sending the link notification.
+        tr->offlineLeft=true;
+        tr->notify({0x25,9,0,0,67,0,100,100});
+        QTest::qWait(50);
+        QVERIFY(c.batteryLeft() != 0);
+        tr->notify({0x15,1,0,1});
+        QTRY_COMPARE_WITH_TIMEOUT(c.batteryLeft(),-1,2000);
+        QCOMPARE(c.batteryLevel(),67);
+        QCOMPARE(c.powerInfo().value("left").toMap().value("before").toInt(),32);
+        tr->left=45; tr->offlineLeft=false; tr->notify({0x15,1,1,1});
+        QTRY_COMPARE_WITH_TIMEOUT(c.batteryLeft(),45,3000);
+        QCOMPARE(c.powerInfo().value("left").toMap().value("after").toInt(),45);
+        QCOMPARE(c.powerInfo().value("gap").toInt(),22);
+        tr->dropNoise=true;
+        c.refreshReadings();
+        QTRY_VERIFY_WITH_TIMEOUT(!c.busy(),3500);
+        QVERIFY(c.refreshingState());
+        QCOMPARE(c.noiseControlMode(),QString("cancelling"));
+        tr->dropNoise=false;
+        c.refreshReadings();
+        QTRY_VERIFY_WITH_TIMEOUT(!c.busy(),2500);
+        QVERIFY(!c.refreshingState());
+        c.disconnectDevice();
+        QTRY_VERIFY_WITH_TIMEOUT(!c.busy(),1500);
+        QCOMPARE(c.batteryLevel(),-1);
+        QCOMPARE(c.batteryLeft(),-1);
+        QCOMPARE(c.codec(),QString("Unknown"));
     }
     void simplifiedChineseLabelsAndFallback() {
         auto& i18n = I18nManager::instance();

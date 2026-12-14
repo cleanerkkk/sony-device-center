@@ -683,6 +683,16 @@ void I18nManager::_initTranslations() {
     // 简体中文 (zh_CN)
     auto& zh = _strings["zh_CN"];
     zh[" (charging at last sync)"] = "（同步时充电中）";
+    zh["Firmware"] = "固件";
+    zh["Refreshing"] = "状态更新中";
+    zh["Idle"] = "待协商";
+    zh["Refreshing previous readings"] = "部分数据暂未更新，正在重试。显示的是最近一次有效读数。";
+    zh["Retrying headset controls"] = "正在重新连接耳机控制通道，请确认耳机已连上电脑。";
+    zh["Reading noise control"] = "正在读取降噪模式";
+    zh["Waiting for a new response"] = "请稍候，可点击刷新状态重新读取";
+    zh["Headphones stopped responding"] = "耳机暂未响应，正在尝试恢复连接。";
+    zh["No verified headset readings"] = "还没有收到有效的耳机状态，正在重试。";
+    zh["Waiting for earbud readings"] = "正在等待耳机电量信息。";
     zh["L "] = "左耳 ";
     zh[" · R "] = " · 右耳 ";
     zh[" · FW "] = " · 固件 ";

@@ -25,12 +25,15 @@ ApplicationWindow {
             color: controller.lastError.length ? window.danger : window.txtDim
             text: controller.lastError.length ? window.tr(controller.lastError) :
                 controller.busy ? window.tr("Working…") :
+                controller.connected && controller.refreshingState ? window.tr("Refreshing previous readings") :
+                controller.wfXm6 && controller.connectionState === "retrying" ? window.tr("Retrying headset controls") :
                 Qt.platform.os === "windows" && !controller.connected && controller.connectionState === "retrying"
                     ? window.tr("Connect the headphones in Windows. This app will retry automatically.")
                     : window.tr("Connection: ") + window.tr(controller.connectionState)
         }
     }
 
+    readonly property bool stableControls: controller.connected && !controller.refreshingState
     property int navIndex: 0
     onNavIndexChanged: if (navIndex === 4) controller.refreshDiscoveredDevices()
 
@@ -673,7 +676,7 @@ ApplicationWindow {
 
                             Glyph {
                                 anchors.centerIn: parent
-                                visible: controller.isCharging
+                                visible: controller.isCharging && !controller.wfXm6
                                 path: window.icons.bolt
                                 size: 16
                                 color: window.success
@@ -690,7 +693,7 @@ ApplicationWindow {
                             Text {
                                 textFormat: Text.PlainText
                                 anchors.centerIn: parent
-                                visible: !controller.isCharging
+                                visible: !controller.isCharging || controller.wfXm6
                                 text: controller.connected && controller.batteryLevel >= 0 ? controller.batteryLevel : "—"
                                 color: window.txt
                                 font.pixelSize: 13
@@ -716,7 +719,7 @@ ApplicationWindow {
                                     Layout.preferredWidth: 6
                                     Layout.preferredHeight: 6
                                     radius: 3
-                                    color: controller.connected ? window.success : window.danger
+                                    color: controller.connected ? (controller.refreshingState ? window.ambientWarm : window.success) : window.danger
 
                                     SequentialAnimation on opacity {
                                         running: controller.connected
@@ -727,7 +730,7 @@ ApplicationWindow {
                                 }
                                 Text {
                                     textFormat: Text.PlainText
-                                    text: controller.connected ? window.tr("connected") : window.tr("disconnected")
+                                    text: controller.connected ? (controller.refreshingState ? window.tr("Refreshing") : window.tr("connected")) : window.tr(controller.connectionState)
                                     color: controller.connected ? window.txtDim : window.txtFaint
                                     font.pixelSize: 11
                                 }
@@ -840,7 +843,7 @@ ApplicationWindow {
                         anchors.rightMargin: 13
                         spacing: 9
 
-                        Glyph { path: window.icons.bluetooth; size: 15; color: controller.connected ? window.success : window.txtFaint }
+                        Glyph { path: window.icons.bluetooth; size: 15; color: window.stableControls ? window.success : window.txtFaint }
 
                         ColumnLayout {
                             Layout.fillWidth: true
@@ -865,7 +868,7 @@ ApplicationWindow {
                             Layout.preferredWidth: 7
                             Layout.preferredHeight: 7
                             radius: 3.5
-                            color: controller.connected ? window.success : window.txtFaint
+                            color: window.stableControls ? window.success : window.txtFaint
                         }
                     }
                 }
@@ -887,8 +890,8 @@ ApplicationWindow {
             ViewPage {
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.margins: 36
-                    spacing: 22
+                    anchors.margins: controller.wfXm6 ? 24 : 36
+                    spacing: controller.wfXm6 ? 14 : 22
 
                     // Header
                     RowLayout {
@@ -908,8 +911,10 @@ ApplicationWindow {
                             }
                             Text {
                                 textFormat: Text.PlainText
-                                visible: controller.batteryLeft >= 0 || controller.batteryRight >= 0 || controller.batteryCase >= 0
-                                text: window.tr("L ") + (controller.batteryLeft >= 0 ? controller.batteryLeft + "%" : "—")
+                                visible: controller.wfXm6 ? !!controller.firmware :
+                                    controller.batteryLeft >= 0 || controller.batteryRight >= 0 || controller.batteryCase >= 0
+                                text: controller.wfXm6 ? window.tr("Firmware") + "  " + controller.firmware :
+                                    window.tr("L ") + (controller.batteryLeft >= 0 ? controller.batteryLeft + "%" : "—")
                                     + window.tr(" · R ") + (controller.batteryRight >= 0 ? controller.batteryRight + "%" : "—")
                                     + window.tr(" · Case ") + (controller.batteryCase >= 0 ? controller.batteryCase + "%" : "—")
                                     + (controller.caseCharging ? window.tr(" (charging at last sync)") : "")
@@ -961,8 +966,15 @@ ApplicationWindow {
                         }
                     }
 
+                    PowerStrip {
+                        theme: window
+                        Layout.fillWidth: true
+                        visible: controller.wfXm6
+                    }
+
                     // Hero
                     Card {
+                        id: summaryCard
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         radius: 24
@@ -977,8 +989,10 @@ ApplicationWindow {
                             Item {
                                 id: heroStage
                                 Layout.alignment: Qt.AlignHCenter
-                                Layout.preferredWidth: 290
-                                Layout.preferredHeight: 290
+                                readonly property real side: controller.wfXm6 ?
+                                    Math.max(90, Math.min(272, summaryCard.height - 197)) : 290
+                                Layout.preferredWidth: side
+                                Layout.preferredHeight: side
 
                                 Bloom {
                                     anchors.centerIn: parent
@@ -998,11 +1012,11 @@ ApplicationWindow {
                                         id: auraRing
                                         required property int index
                                         readonly property bool inward: controller.noiseControlMode === "cancelling"
-                                        readonly property bool live: controller.noiseControlMode !== "off"
+                                        readonly property bool live: controller.connected && controller.noiseControlMode !== "unknown" && controller.noiseControlMode !== "off"
 
                                         anchors.centerIn: parent
                                         z: -1
-                                        width: 252 + index * 58
+                                        width: heroStage.side * (0.87 + index * 0.19)
                                         height: width
                                         radius: width / 2
                                         color: "transparent"
@@ -1063,7 +1077,7 @@ ApplicationWindow {
                                 textFormat: Text.PlainText
                                 Layout.alignment: Qt.AlignHCenter
                                 Layout.topMargin: 10
-                                text: controller.noiseControlMode === "unknown" ? window.tr("Unknown") : controller.noiseControlMode === "cancelling" ? window.tr("Noise Cancelling")
+                                text: controller.noiseControlMode === "unknown" ? (controller.connected ? window.tr("Reading noise control") : window.tr("disconnected")) : controller.noiseControlMode === "cancelling" ? window.tr("Noise Cancelling")
                                     : controller.noiseControlMode === "ambient" ? window.tr("Ambient Sound")
                                     : window.tr("Processing Off")
                                 color: window.txt
@@ -1076,7 +1090,7 @@ ApplicationWindow {
                                 textFormat: Text.PlainText
                                 Layout.alignment: Qt.AlignHCenter
                                 Layout.topMargin: 2
-                                text: controller.noiseControlMode === "unknown" ? window.tr("Unknown") : controller.noiseControlMode === "cancelling" ? window.tr("The outside world is sealed out")
+                                text: controller.noiseControlMode === "unknown" ? (controller.connected ? window.tr("Waiting for a new response") : window.tr("Waiting for Bluetooth")) : controller.noiseControlMode === "cancelling" ? window.tr("The outside world is sealed out")
                                     : controller.noiseControlMode === "ambient" ? window.tr("Level ") + controller.ambientLevel + window.tr(" · hearing your surroundings")
                                     : window.tr("Straight signal, no processing")
                                 color: window.txtFaint
@@ -1086,7 +1100,8 @@ ApplicationWindow {
                             // Quick actions
                             RowLayout {
                                 Layout.alignment: Qt.AlignHCenter
-                                Layout.topMargin: 30
+                                enabled: controller.connected
+                                Layout.topMargin: controller.wfXm6 ? 14 : 30
                                 spacing: 11
 
                                 PillButton {
@@ -1117,7 +1132,7 @@ ApplicationWindow {
                             // Secondary: a link to another screen, not a fourth mode.
                             PillButton {
                                 Layout.alignment: Qt.AlignHCenter
-                                Layout.topMargin: 12
+                                Layout.topMargin: controller.wfXm6 ? 6 : 12
                                 compact: true
                                 text: window.tr("EQ · ") + window.tr(controller.equalizerPresetName)
                                 glyphPath: window.icons.sliders
@@ -1172,6 +1187,7 @@ ApplicationWindow {
                             delegate: Card {
                                 id: modeCard
                                 required property var modelData
+                                enabled: controller.connected
                                 readonly property bool current: controller.noiseControlMode === modelData.mode
 
                                 Layout.fillWidth: true
@@ -1439,7 +1455,7 @@ ApplicationWindow {
                                 }
 
                                 HoverHandler { id: chipHover; cursorShape: Qt.PointingHandCursor }
-                                TapHandler { id: chipTap; onTapped: controller.setEqualizerPreset(chip.modelData.id) }
+                                TapHandler { id: chipTap; enabled: controller.connected; onTapped: controller.setEqualizerPreset(chip.modelData.id) }
 
                                 Text {
                                     textFormat: Text.PlainText

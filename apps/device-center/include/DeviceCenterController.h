@@ -33,6 +33,8 @@ class DeviceCenterController : public QObject {
     Q_PROPERTY(int batteryRight READ batteryRight NOTIFY stateChanged)
     Q_PROPERTY(int batteryCase READ batteryCase NOTIFY stateChanged)
     Q_PROPERTY(bool caseCharging READ caseCharging NOTIFY stateChanged)
+    Q_PROPERTY(QVariantMap powerInfo READ powerInfo NOTIFY stateChanged)
+    Q_PROPERTY(bool refreshingState READ refreshingState NOTIFY stateChanged)
     Q_PROPERTY(bool isCharging READ isCharging NOTIFY stateChanged)
     Q_PROPERTY(QString noiseControlMode READ noiseControlMode NOTIFY stateChanged)
     Q_PROPERTY(int ambientLevel READ ambientLevel NOTIFY stateChanged)
@@ -131,6 +133,9 @@ public:
     Q_INVOKABLE void connectDevice(const QString& address, const QString& name = "");
     Q_INVOKABLE void disconnectDevice();
     Q_INVOKABLE void refreshDiscoveredDevices();
+    Q_INVOKABLE void refreshReadings() { _send("refreshReadings"); }
+    QVariantMap powerInfo() const { return _powerInfo; }
+    bool refreshingState() const { return _refreshingState; }
 
 signals:
     void stateChanged();
@@ -147,7 +152,17 @@ private:
     quint64 _generation{0};
     bool _busy{true};
     QString _lastError, _connectionState{"searching"}, _codec{"Unknown"}, _firmware;
-    QVariantMap _features;
+    QVariantMap _features, _powerInfo;
+    bool _refreshingState{false};
+    // Keep the comparison only for this app session and this device.
+    struct EarHistory {
+        int last{-1}, before{-1}, after{-1};
+        qint64 offlineAt{}, returnedAt{};
+        void observe(bool offline, bool confirmed, int level, qint64 now);
+        QVariantMap present(qint64 now) const;
+    };
+    EarHistory _leftHistory, _rightHistory;
+    QString _historyAddress;
     QJsonObject _capabilities;
 
     // Cached UI state
