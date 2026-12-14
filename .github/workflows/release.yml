@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - 'v*'
+      # This Windows fork ships a separately verified portable release.
+      # Keep upstream packaging for the standard numeric tags.
+      - '!v0.1.6-xm6.2'
   workflow_dispatch:
 
 permissions:
